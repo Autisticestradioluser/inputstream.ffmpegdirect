@@ -1,3 +1,16 @@
+v22.2.10.20260929
+- mpegts: keep the analysed AVFormatContext instead of disposing it and re-opening.
+  The re-open set m_reopen=true, and because m_streaminfo = !m_isRealTimeStream && !m_reopen
+  the second pass never called avformat_find_stream_info again, leaving the context with codec
+  IDs but no profile, resolution or channel count. The addon therefore reported
+  AV_PROFILE_UNKNOWN, which Kodi's CDVDDemuxClient::SetStreamProps re-seeded on every stream
+  re-open, re-arming its profile-change detection once per audio frame (observed: 193,041
+  profile-change detections across 193,045 stream re-opens over 68 minutes, one per AAC
+  frame at 48 kHz).
+- mpegts: raise analyzeduration from 500000 to 3000000us so codec parameters have time to
+  resolve on a live, non-seekable feed.
+- mpegts: stop setting skipCreateStreams, so streams are created from the analysed context.
+
 v22.2.9
 - Made FFmpeg wait for vendored bzip2 and removed bzip2's unused zlib prerequisite
 

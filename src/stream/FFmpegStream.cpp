@@ -741,14 +741,19 @@ bool FFmpegStream::Open(bool fileinfo)
                         "empty. Please report this bug.");
   }
 
-  // don't re-open mpegts streams with hevc encoding as the params are not correctly detected again
+  // Analyse mpegts and keep the analysed context. Upstream disposed of it and re-opened
+  // with m_reopen=true, and since m_streaminfo = !m_isRealTimeStream && !m_reopen the second
+  // pass never called avformat_find_stream_info again. The surviving context kept the codec
+  // IDs but had no profile, resolution or channel count, so we reported
+  // AV_PROFILE_UNKNOWN to Kodi — which CDVDDemuxClient::SetStreamProps re-seeded on every
+  // stream re-open, re-arming its profile-change detection once per audio frame.
+  // m_checkTransportStream is still set: it drives start-on-I-frame and timestamp rebasing.
   if (iformat && (strcmp(iformat->name, "mpegts") == 0) && !fileinfo && !isBluray &&
       m_pFormatContext->nb_streams > 0 && m_pFormatContext->streams != nullptr &&
       m_pFormatContext->streams[0]->codecpar->codec_id != AV_CODEC_ID_HEVC)
   {
-    av_opt_set_int(m_pFormatContext, "analyzeduration", 500000, 0);
+    av_opt_set_int(m_pFormatContext, "analyzeduration", 3000000, 0);
     m_checkTransportStream = true;
-    skipCreateStreams = true;
   }
   else if (!iformat || ((strcmp(iformat->name, "mpegts") != 0) ||
                         ((strcmp(iformat->name, "mpegts") == 0) &&
@@ -874,16 +879,6 @@ bool FFmpegStream::Open(bool fileinfo)
   m_dtsAtDisplayTime = STREAM_NOPTS_VALUE;
   m_startTime = 0;
   m_seekStream = -1;
-
-  if (m_checkTransportStream && m_streaminfo)
-  {
-    int64_t duration = m_pFormatContext->duration;
-    Dispose();
-    m_reopen = true;
-    if (!Open(false))
-      return false;
-    m_pFormatContext->duration = duration;
-  }
 
   return true;
 }

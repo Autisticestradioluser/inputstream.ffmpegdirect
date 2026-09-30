@@ -60,6 +60,20 @@ if(NOT WIN32)
     list(APPEND EXTRA_CONF --cc=${CMAKE_C_COMPILER} --cxx=${CMAKE_CXX_COMPILER})
   endif()
 
+  # NDK clang defaults to the HOST triple when --target is absent. CMake injects --target
+  # per-compile, so CMAKE_C_FLAGS never carry it, but ffmpeg's configure compiles and links
+  # its own probes directly — producing x86-64 objects that cannot link against the ARM
+  # depends libraries. Pass the target through explicitly.
+  if(CORE_SYSTEM_NAME STREQUAL android AND ANDROID_ABI)
+    if(ANDROID_ABI STREQUAL arm64-v8a)
+      list(APPEND EXTRA_CONF --extra-cflags=--target=aarch64-none-linux-android21
+                             --extra-ldflags=--target=aarch64-none-linux-android21)
+    elseif(ANDROID_ABI STREQUAL armeabi-v7a)
+      list(APPEND EXTRA_CONF --extra-cflags=--target=armv7a-none-linux-androideabi21
+                             --extra-ldflags=--target=armv7a-none-linux-androideabi21)
+    endif()
+  endif()
+
   if(CMAKE_CROSSCOMPILING)
     list(APPEND EXTRA_CONF --enable-cross-compile --arch=${CPU})
     list(APPEND EXTRA_CONF --ar=${CMAKE_AR} --strip=${CMAKE_STRIP})
@@ -105,7 +119,15 @@ if(NOT WIN32)
     if(CPU MATCHES arm64)
       list(APPEND EXTRA_CONF --cpu=cortex-a53 --arch=aarch64)
     elseif(CPU MATCHES arm)
-      list(APPEND EXTRA_CONF --cpu=cortex-a9)
+      if(CMAKE_C_FLAGS MATCHES "-march=armv8-a")
+        # armv8a32 build (ARMv8-A tuning on the armeabi-v7a ABI). ffmpeg places -mcpu AFTER the tuning
+        # flags, so cortex-a9 would downgrade every ffmpeg object to ARMv7 and the
+        # link then fails with "Linking two modules of different target triples"
+        # (thumbv7 depends vs thumbv8a addon).
+        list(APPEND EXTRA_CONF --cpu=cortex-a53)
+      else()
+        list(APPEND EXTRA_CONF --cpu=cortex-a9)
+      endif()
     elseif(CPU MATCHES x86_64)
       list(APPEND EXTRA_CONF --cpu=x86-64)
     else()
