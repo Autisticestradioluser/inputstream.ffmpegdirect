@@ -1,3 +1,11 @@
+v22.2.11.20261001
+- FFmpegStream::OpenStream() returned true unconditionally while opening nothing. Kodi read that
+  as "the stream parameters changed" and re-seeded its own stream-property mirror from ours on
+  every re-open, which reset the AAC profile from the parser's AV_PROFILE_AAC_LOW back to
+  codecpar's AV_PROFILE_AAC_HE. Every packet then looked like a profile change, so core returned
+  a STREAMCHANGE packet instead of the media packet: one stream re-open per AAC frame
+  (observed 27,388 re-opens over 19.5 minutes, all on the audio stream). It now reports false.
+
 v22.2.10.20260929
 - mpegts: keep the analysed AVFormatContext instead of disposing it and re-opening.
   The re-open set m_reopen=true, and because m_streaminfo = !m_isRealTimeStream && !m_reopen

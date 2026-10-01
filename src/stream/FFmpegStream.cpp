@@ -250,7 +250,12 @@ void FFmpegStream::EnableStream(int streamid, bool enable)
 
 bool FFmpegStream::OpenStream(int streamid)
 {
-  return true;
+  // This opens nothing and changes no stream parameters. Reporting otherwise made Kodi
+  // re-seed its stream-property mirror from ours on every re-open, which reset the AAC
+  // profile from the parser's AV_PROFILE_AAC_LOW back to codecpar's AV_PROFILE_AAC_HE. That
+  // read as a profile change on every packet, so core returned STREAMCHANGE in place of the
+  // media packet - once per AAC frame.
+  return false;
 }
 
 void FFmpegStream::DemuxReset()
