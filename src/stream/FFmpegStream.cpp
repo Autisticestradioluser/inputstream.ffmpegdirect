@@ -272,6 +272,7 @@ void FFmpegStream::DemuxReset()
 
 void FFmpegStream::DemuxAbort()
 {
+  m_demuxAborted = true;
   m_timeout.SetExpired();
 }
 
@@ -296,6 +297,7 @@ void FFmpegStream::DemuxFlush()
 
 DEMUX_PACKET* FFmpegStream::DemuxRead()
 {
+  m_demuxAborted = false;
   DEMUX_PACKET* pPacket = NULL;
   // on some cases where the received packet is invalid we will need to return an empty packet (0 length) otherwise the main loop (in CVideoPlayer)
   // would consider this the end of stream and stop.

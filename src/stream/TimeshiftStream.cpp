@@ -99,8 +99,9 @@ void TimeshiftStream::DoReadWrite()
   // the stream ended, Kodi's own end-of-stream path never runs. Track the idle time and declare
   // the stream finished instead.
   //
-  // 30s is deliberately well above TIMESHIFT_SEGMENT_LENGTH_SECS (12s) and above the worst gap
-  // ever observed on this provider (26.5s), so it cannot fire during healthy playback.
+  // 30s is deliberately above TIMESHIFT_SEGMENT_LENGTH_SECS (12s) and above the largest gap
+  // actually measured between segment rollovers on this provider (17.9s). That is real margin,
+  // but it is not a guarantee - a provider with a longer quiet period than 30s would be cut off.
   constexpr auto SOURCE_IDLE_TIMEOUT = std::chrono::seconds(30);
   constexpr auto SOURCE_IDLE_BACKOFF = std::chrono::milliseconds(50);
 
@@ -110,7 +111,7 @@ void TimeshiftStream::DoReadWrite()
   while (m_running)
   {
     DEMUX_PACKET* pPacket = FFmpegStream::DemuxRead();
-    if (!pPacket && Aborted())
+    if (!pPacket && DemuxAborted())
     {
       // DemuxRead() also returns nullptr when we aborted the read ourselves, which happens on
       // seek, flush and stream close. That is not a dead source, so it must not age the idle

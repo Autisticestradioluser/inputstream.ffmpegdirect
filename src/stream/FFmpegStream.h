@@ -16,6 +16,7 @@
 #include <iostream>
 #include <map>
 #include <memory>
+#include <atomic>
 #include <mutex>
 #include <string>
 #include <sstream>
@@ -173,6 +174,15 @@ private:
   int m_seekStream;
 
   kodi::tools::CEndTime  m_timeout;
+
+  // m_timeout is shared by the open timeout, the per-read timeout, the interrupt callback and
+  // DemuxAbort(), and DemuxRead() resets it to infinite on the way out - so it cannot be used
+  // to tell "we aborted" from "the source is gone". Track that separately.
+  std::atomic<bool> m_demuxAborted{false};
+
+public:
+  bool DemuxAborted() const { return m_demuxAborted; }
+
 
   // Due to limitations of ffmpeg, we only can detect a program change
   // with a packet. This struct saves the packet for the next read and

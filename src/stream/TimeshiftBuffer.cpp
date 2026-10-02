@@ -251,23 +251,34 @@ DEMUX_PACKET* TimeshiftBuffer::ReadPacket()
   {
     m_readSegment->LoadSegment();
 
-    packet = m_readSegment->ReadPacket();
+    // Read here only on the normal path. Once the source is finished the drain block below does
+    // the reading, and reading here as well would overwrite (and leak) the packet it returns.
+    if (!m_finished)
+      packet = m_readSegment->ReadPacket();
 
     if (!m_readSegment->HasPacketAvailable() && m_readSegment->ReadAllPackets())
     {
       std::shared_ptr<TimeshiftSegment> m_previousReadSegment = m_readSegment;
 
       m_readSegment = m_readSegment->GetNextSegment();
-      if (!m_readSegment) // We need to load the next read segment from disk as it doesn't exist in memory
+      // Fabricating a successor is only correct while the writer is still producing: that is how
+      // a segment on disk from an earlier part of the session gets reloaded. After the source is
+      // finished there is provably no successor (AddPacket() refuses further packets), and
+      // making one here is not harmless: the TimeshiftSegment constructor creates the .seg file
+      // and ForceLoadSegment/LoadSegment marks it m_completed unconditionally, so every
+      // subsequent call would repeat it - one file per call, forever.
+      if (!m_readSegment && !m_finished)
       {
         m_readSegment = std::make_shared<TimeshiftSegment>(m_demuxPacketManager, m_streamId, m_previousReadSegment->GetSegmentId() + 1, m_timeshiftBufferPath);
         m_readSegment->ForceLoadSegment();
       }
-      m_readSegment->ResetReadIndex();
 
-      m_previousReadSegment->ClearPackets();
       if (m_readSegment)
+      {
+        m_readSegment->ResetReadIndex();
+        m_previousReadSegment->ClearPackets();
         Log(LOGLEVEL_DEBUG, "%s - Reading next segment with id: %d, packet count: %d", __FUNCTION__, m_readSegment->GetSegmentId(), m_readSegment->GetPacketCount());
+      }
     }
 
     // Once the source has been declared finished, keep serving whatever is still buffered and
