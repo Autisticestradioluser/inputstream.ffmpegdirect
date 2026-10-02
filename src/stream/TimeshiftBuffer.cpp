@@ -70,7 +70,17 @@ TimeshiftBuffer::~TimeshiftBuffer()
 
 bool TimeshiftBuffer::Start(const std::string& streamId)
 {
+  // Start() truncates and reopens the .idx file below, so the segment counters must restart at
+  // zero with it. SearchOnDiskIndex() assumes line N describes segment N (it offsets by
+  // searchValue * SEGMENT_INDEX_FILE_LINE_LENGTH), so leaving a stale m_currentSegmentIndex
+  // would make every lookup after a restart land on the wrong line.
   m_finished = false;
+  m_currentSegmentIndex = 0;
+  m_segmentTotalCount = 0;
+  m_earliestOnDiskSegmentId = 0;
+  m_lastSegmentSecondsSinceStart = 0;
+  m_lastPacketSecondsSinceStart = 0;
+  m_segmentTimeIndexMap.clear();
   m_segmentIndexFilePath = m_timeshiftBufferPath + "/" + streamId + ".idx";
   // We need to pass the overwrite parameter as true as otherwise
   // opening on SMB for write on android will fail.
@@ -270,21 +280,20 @@ DEMUX_PACKET* TimeshiftBuffer::ReadPacket()
     // from what the SEGMENT still holds, and hand back whatever it has, empty or not.
     if (m_finished)
     {
-      // Skip forward over segments that are exhausted but complete. This needs a loop, not a
-      // single retry: ForceLoadSegment() on a missing .seg file yields a segment that is empty but
-      // not m_completed, and the rollover above will not advance past it.
+      // Walk ONLY the real in-memory chain. Once the writer has stopped there is nothing beyond
+      // the last segment it actually produced.
+      //
+      // Do NOT fabricate a successor here. The TimeshiftSegment constructor creates the .seg
+      // file if it is missing, and ForceLoadSegment/LoadSegment then marks that empty segment
+      // m_completed unconditionally - so the drain condition below is immediately true again
+      // and the loop never terminates, creating a file per iteration until storage is full.
       while (m_readSegment && !m_readSegment->HasPacketAvailable() && m_readSegment->ReadAllPackets())
       {
-        std::shared_ptr<TimeshiftSegment> previousSegment = m_readSegment;
+        std::shared_ptr<TimeshiftSegment> nextSegment = m_readSegment->GetNextSegment();
+        if (!nextSegment)
+          break;
 
-        m_readSegment = m_readSegment->GetNextSegment();
-        if (!m_readSegment)
-        {
-          m_readSegment = std::make_shared<TimeshiftSegment>(m_demuxPacketManager, m_streamId,
-                                                             previousSegment->GetSegmentId() + 1,
-                                                             m_timeshiftBufferPath);
-          m_readSegment->ForceLoadSegment();
-        }
+        m_readSegment = nextSegment;
         m_readSegment->ResetReadIndex();
       }
 

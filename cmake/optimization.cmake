@@ -12,8 +12,11 @@
 # BEFORE CMAKE_BUILD_TYPE is guaranteed to be set in all generator paths.
 # Guard with if(Release) and the flags silently vanish. Apply unconditionally.
 
-string(REGEX REPLACE "-g" "" CMAKE_C_FLAGS "${CMAKE_C_FLAGS}")
-string(REGEX REPLACE "-g" "" CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS}")
+# Anchored, so this strips the -g debug flag without eating the "g" out of any
+# other flag containing it (--gc-sections, -Wl,-z,...). An unanchored "-g" silently
+# corrupts those.
+string(REGEX REPLACE "(^| )-g( |$)" " " CMAKE_C_FLAGS "${CMAKE_C_FLAGS}")
+string(REGEX REPLACE "(^| )-g( |$)" " " CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS}")
 set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -O2 -flto=thin -DNDEBUG -ffunction-sections -fdata-sections")
 set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -O2 -flto=thin -DNDEBUG -ffunction-sections -fdata-sections")
 set(CMAKE_C_FLAGS_RELEASE "-O2 -flto=thin -DNDEBUG -ffunction-sections -fdata-sections")

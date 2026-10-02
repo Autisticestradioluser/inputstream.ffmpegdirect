@@ -110,6 +110,14 @@ void TimeshiftStream::DoReadWrite()
   while (m_running)
   {
     DEMUX_PACKET* pPacket = FFmpegStream::DemuxRead();
+    if (!pPacket && Aborted())
+    {
+      // DemuxRead() also returns nullptr when we aborted the read ourselves, which happens on
+      // seek, flush and stream close. That is not a dead source, so it must not age the idle
+      // timer - otherwise a slow seek ends the stream.
+      lastPacketTime = std::chrono::steady_clock::now();
+    }
+
     if (pPacket)
     {
       {
