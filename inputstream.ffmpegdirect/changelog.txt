@@ -1,3 +1,17 @@
+v22.2.12.20261002
+- Timeshift: declare end of stream when the source stops delivering, instead of looping on it.
+  When a live source dies, DemuxRead() returns nullptr immediately and for as long as the stream
+  is left alone. DoReadWrite() had no handling for that: it spun on the empty reads (burning a
+  core for tens of minutes) and the buffer was never told the stream had ended, so Kodi's own
+  end-of-stream path never ran and playback sat frozen until it was cancelled.
+  DoReadWrite() now tracks how long since the last real packet and, after 30 seconds, closes the
+  segment being written and signals end of stream. The threshold sits well above the 12-second
+  segment length and above the longest gap observed on a healthy stream, so it cannot fire
+  during normal playback.
+- Timeshift: back off briefly when the demuxer has no packet, rather than spinning on it.
+- TimeshiftBuffer: new Finish() to close out the segment being written, so packets already
+  buffered can still be read back from disk before end of stream is reported.
+
 v22.2.11.20261001
 - FFmpegStream::OpenStream() returned true unconditionally while opening nothing. Kodi read that
   as "the stream parameters changed" and re-seeded its own stream-property mirror from ours on

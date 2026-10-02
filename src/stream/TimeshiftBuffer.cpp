@@ -70,6 +70,7 @@ TimeshiftBuffer::~TimeshiftBuffer()
 
 bool TimeshiftBuffer::Start(const std::string& streamId)
 {
+  m_finished = false;
   m_segmentIndexFilePath = m_timeshiftBufferPath + "/" + streamId + ".idx";
   // We need to pass the overwrite parameter as true as otherwise
   // opening on SMB for write on android will fail.
@@ -101,6 +102,16 @@ bool TimeshiftBuffer::Start(const std::string& streamId)
 void TimeshiftBuffer::AddPacket(DEMUX_PACKET* packet)
 {
   std::lock_guard<std::mutex> lock(m_mutex);
+
+  // The source has been declared finished. Accepting a further packet would roll the write
+  // segment over and emit a second index line for a segment Finish() already closed.
+  if (m_finished)
+  {
+    // Return the packet to Kodi rather than dropping it - the early return above would
+    // otherwise leak the caller's allocation.
+    m_demuxPacketManager->FreeDemuxPacketFromInputStreamAPI(packet);
+    return;
+  }
 
   // Useful for debugging the initial set of packets in a stream
   if (m_readingInitialPackets)
@@ -188,6 +199,39 @@ void TimeshiftBuffer::RemoveOldestInMemoryAndOnDiskSegments()
   }
 }
 
+void TimeshiftBuffer::Finish()
+{
+  std::lock_guard<std::mutex> lock(m_mutex);
+
+  if (m_finished)
+    return;
+
+  m_finished = true;
+
+  // Close out the segment currently being written so it can still be read back from disk.
+  if (!m_writeSegment || m_writeSegment->GetPacketCount() == 0)
+    return;
+
+  m_writeSegment->MarkAsComplete();
+
+  if (m_segmentIndexFileHandle.IsOpen())
+  {
+    // Must stay byte-identical in FORMAT to the per-segment write above: SearchOnDiskIndex()
+    // derives the on-disk offset as (searchValue * SEGMENT_INDEX_FILE_LINE_LENGTH), so a
+    // different width silently corrupts every index lookup after this point.
+    // The end value is EXCLUSIVE, as in the rollover write, where it is the first second of the
+    // NEXT segment. SearchOnDiskIndex() tests searchValue < timeIndexEnd, so writing the last
+    // packet's own second here would make that second unreachable by a time seek.
+    std::string line = StringUtils::Format("%9d,%9d,%9d\n", m_writeSegment->GetSegmentId(),
+                                           m_lastSegmentSecondsSinceStart,
+                                           m_lastPacketSecondsSinceStart + 1);
+    m_segmentIndexFileHandle.Write(line.c_str(), line.length());
+  }
+
+  Log(LOGLEVEL_DEBUG, "%s - Source finished, closed segment id: %d, last packet seconds: %d",
+      __FUNCTION__, m_writeSegment->GetSegmentId(), m_lastPacketSecondsSinceStart);
+}
+
 DEMUX_PACKET* TimeshiftBuffer::ReadPacket()
 {
   std::lock_guard<std::mutex> lock(m_mutex);
@@ -214,6 +258,43 @@ DEMUX_PACKET* TimeshiftBuffer::ReadPacket()
       m_previousReadSegment->ClearPackets();
       if (m_readSegment)
         Log(LOGLEVEL_DEBUG, "%s - Reading next segment with id: %d, packet count: %d", __FUNCTION__, m_readSegment->GetSegmentId(), m_readSegment->GetPacketCount());
+    }
+
+    // Once the source has been declared finished, keep serving whatever is still buffered and
+    // report the end of the stream only once the buffer is genuinely drained.
+    //
+    // A zero-size packet is NOT a reliable "exhausted" signal here. TimeshiftSegment::ReadPacket()
+    // returns an allocated zero-size packet when a segment is empty, but zero-size packets are also
+    // stored legitimately - FFmpegStream::DemuxRead() produces them on the EAGAIN/timeout and
+    // STREAMCHANGE paths, and DoReadWrite() feeds every non-null packet to AddPacket(). So decide
+    // from what the SEGMENT still holds, and hand back whatever it has, empty or not.
+    if (m_finished)
+    {
+      // Skip forward over segments that are exhausted but complete. This needs a loop, not a
+      // single retry: ForceLoadSegment() on a missing .seg file yields a segment that is empty but
+      // not m_completed, and the rollover above will not advance past it.
+      while (m_readSegment && !m_readSegment->HasPacketAvailable() && m_readSegment->ReadAllPackets())
+      {
+        std::shared_ptr<TimeshiftSegment> previousSegment = m_readSegment;
+
+        m_readSegment = m_readSegment->GetNextSegment();
+        if (!m_readSegment)
+        {
+          m_readSegment = std::make_shared<TimeshiftSegment>(m_demuxPacketManager, m_streamId,
+                                                             previousSegment->GetSegmentId() + 1,
+                                                             m_timeshiftBufferPath);
+          m_readSegment->ForceLoadSegment();
+        }
+        m_readSegment->ResetReadIndex();
+      }
+
+      if (!m_readSegment || !m_readSegment->HasPacketAvailable())
+      {
+        Log(LOGLEVEL_DEBUG, "%s - Reached end of stream", __FUNCTION__);
+        return nullptr;
+      }
+
+      packet = m_readSegment->ReadPacket();
     }
 
     if (packet && packet->pts != STREAM_NOPTS_VALUE && packet->pts > 0)

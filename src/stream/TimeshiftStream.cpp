@@ -9,6 +9,9 @@
 
 #include "../utils/Log.h"
 
+#include <chrono>
+#include <thread>
+
 #ifndef __STDC_CONSTANT_MACROS
 #define __STDC_CONSTANT_MACROS
 #endif
@@ -90,13 +93,47 @@ void TimeshiftStream::Close()
 void TimeshiftStream::DoReadWrite()
 {
   Log(LOGLEVEL_DEBUG, "%s - Timeshift: started", __FUNCTION__);
+
+  // A live source that dies mid-stream leaves DemuxRead() returning nullptr immediately and for
+  // ever. Spinning on that pegs a core for tens of minutes and, because the buffer never learns
+  // the stream ended, Kodi's own end-of-stream path never runs. Track the idle time and declare
+  // the stream finished instead.
+  //
+  // 30s is deliberately well above TIMESHIFT_SEGMENT_LENGTH_SECS (12s) and above the worst gap
+  // ever observed on this provider (26.5s), so it cannot fire during healthy playback.
+  constexpr auto SOURCE_IDLE_TIMEOUT = std::chrono::seconds(30);
+  constexpr auto SOURCE_IDLE_BACKOFF = std::chrono::milliseconds(50);
+
+  bool seenData = false;
+  auto lastPacketTime = std::chrono::steady_clock::now();
+
   while (m_running)
   {
     DEMUX_PACKET* pPacket = FFmpegStream::DemuxRead();
     if (pPacket)
     {
-      std::lock_guard<std::mutex> lock(m_mutex);
-      m_timeshiftBuffer.AddPacket(pPacket);
+      {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        m_timeshiftBuffer.AddPacket(pPacket);
+      }
+      lastPacketTime = std::chrono::steady_clock::now();
+      seenData = true;
+    }
+    else if (seenData && std::chrono::steady_clock::now() - lastPacketTime >= SOURCE_IDLE_TIMEOUT)
+    {
+      Log(LOGLEVEL_ERROR,
+          "%s - No packet from source for %d seconds - declaring end of stream",
+          __FUNCTION__, static_cast<int>(SOURCE_IDLE_TIMEOUT.count()));
+      m_timeshiftBuffer.Finish();
+      m_condition.notify_all();
+      m_running = false;
+      break;
+    }
+    else
+    {
+      // Do not spin: a dead source would otherwise burn a core at full tilt.
+      std::this_thread::sleep_for(SOURCE_IDLE_BACKOFF);
+      continue;
     }
 
     m_condition.notify_one();

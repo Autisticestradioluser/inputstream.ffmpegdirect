@@ -42,6 +42,7 @@ public:
 
   void AddPacket(DEMUX_PACKET* packet);
   DEMUX_PACKET* ReadPacket();
+  void Finish();
   bool Seek(double timeMs);
   void SetPaused(bool paused);
 
@@ -106,6 +107,7 @@ private:
   std::string m_streamId;
 
   bool m_readingInitialPackets = true;
+  bool m_finished = false;
 
   kodi::vfs::CFile m_segmentIndexFileHandle;
 
