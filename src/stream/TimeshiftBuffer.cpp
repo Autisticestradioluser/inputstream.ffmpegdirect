@@ -382,7 +382,10 @@ void TimeshiftBuffer::SetPaused(bool paused)
   {
     // If the read segment is not in memory clear it's next pointer so stays only on disk
     // Otherwise the the shared pointer will stay referenced.
-    if (m_readSegment->GetSegmentId() < m_firstSegment->GetSegmentId())
+    // Both pointers can be null: after the stream ends and the buffer drains, m_readSegment
+    // is left null because we deliberately stop fabricating a successor.
+    if (m_readSegment && m_firstSegment &&
+        m_readSegment->GetSegmentId() < m_firstSegment->GetSegmentId())
       m_readSegment->SetNextSegment(nullptr);
   }
 
