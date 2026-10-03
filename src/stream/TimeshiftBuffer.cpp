@@ -322,6 +322,22 @@ DEMUX_PACKET* TimeshiftBuffer::ReadPacket()
   }
   else
   {
+    // m_readSegment is null. On a finished buffer that means the drain above has consumed every
+    // segment, so there is genuinely nothing left to hand back. Returning a zero-size packet here
+    // is what core reads as "still working, ask me again": CVideoPlayer::Process()
+    // (VideoPlayer.cpp:1722-1731) frees it, sleeps 10ms and loops, so the end of stream is never
+    // signalled and the player spins on a frozen frame until the user cancels.
+    //
+    // The drain path returns nullptr exactly once and leaves m_readSegment null behind it, so
+    // without this every subsequent call fell through to the packet below. That is why a clean
+    // end-of-stream still failed to stop playback.
+    //
+    // Guarding on m_finished is sufficient and self-resetting: Start() clears it, so a restarted
+    // buffer goes back to returning the zero-size "nothing yet" packet, which is what the live
+    // path needs.
+    if (m_finished)
+      return nullptr;
+
     packet = m_demuxPacketManager->AllocateDemuxPacketFromInputStreamAPI(0);
   }
 
