@@ -251,10 +251,17 @@ void FFmpegStream::EnableStream(int streamid, bool enable)
 bool FFmpegStream::OpenStream(int streamid)
 {
   // This opens nothing and changes no stream parameters. Reporting otherwise made Kodi
-  // re-seed its stream-property mirror from ours on every re-open, which reset the AAC
-  // profile from the parser's AV_PROFILE_AAC_LOW back to codecpar's AV_PROFILE_AAC_HE. That
-  // read as a profile change on every packet, so core returned STREAMCHANGE in place of the
-  // media packet - once per AAC frame.
+  // re-seed its stream-property mirror from ours on every re-open.
+  //
+  // The original justification was an AAC profile flip between AV_PROFILE_AAC_HE and
+  // AV_PROFILE_AAC_LOW. That was investigated and could be neither confirmed nor refuted:
+  // FFmpeg's AAC decoder sets avctx->profile from the object type on every decoded frame
+  // (libavcodec/aac/aacdec.c: "AV_PROFILE_AAC_* defines are all object_type - 1"), not from an
+  // ADTS header, and the parser never sets a profile at all - so the "parser only reads ADTS"
+  // reasoning that first withdrew the claim is itself wrong. The 22.2.10.20260929 changelog entry
+  // does establish that the comparison fired, 193,041 times. Kept because re-seeding a
+  // stream-property mirror on a call that opens nothing is wrong regardless; not known to be what
+  // stopped the churn.
   return false;
 }
 

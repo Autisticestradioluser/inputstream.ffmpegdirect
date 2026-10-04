@@ -13,12 +13,18 @@ v22.2.12.20261002
   buffered can still be read back from disk before end of stream is reported.
 
 v22.2.11.20261001
-- FFmpegStream::OpenStream() returned true unconditionally while opening nothing. Kodi read that
-  as "the stream parameters changed" and re-seeded its own stream-property mirror from ours on
-  every re-open, which reset the AAC profile from the parser's AV_PROFILE_AAC_LOW back to
-  codecpar's AV_PROFILE_AAC_HE. Every packet then looked like a profile change, so core returned
-  a STREAMCHANGE packet instead of the media packet: one stream re-open per AAC frame
-  (observed 27,388 re-opens over 19.5 minutes, all on the audio stream). It now reports false.
+- FFmpegStream::OpenStream() returned true unconditionally while opening nothing, so Kodi treated
+  every stream re-open as a parameter change and re-seeded its stream-property mirror from ours.
+  It now reports false.
+  The original justification was an AAC profile flip between AV_PROFILE_AAC_HE and
+  AV_PROFILE_AAC_LOW. That was investigated and could be neither confirmed nor refuted: FFmpeg's
+  AAC *decoder* sets avctx->profile from the object type on every decoded frame (libavcodec/aac/
+  aacdec.c: "AV_PROFILE_AAC_* defines are all object_type - 1"), not from an ADTS header, and the
+  parser never sets a profile at all - so the "parser only reads ADTS" reasoning that first
+  withdrew the claim is itself wrong. What v22.2.10.20260929 below does establish is that the
+  comparison did fire, 193,041 times. The change is kept because re-seeding a stream-property
+  mirror on a call that opens nothing is wrong regardless; it is not known to be what stopped the
+  churn, and no confirmed mechanism for that is recorded here.
 
 v22.2.10.20260929
 - mpegts: keep the analysed AVFormatContext instead of disposing it and re-opening.
