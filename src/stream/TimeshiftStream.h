@@ -47,6 +47,7 @@ public:
 private:
   void DoReadWrite();
   bool Start();
+  bool RecoverSource(int maxAttempts, int perAttemptMs);
   std::string GenerateStreamId(const std::string streamUrl);
 
   std::mt19937 m_randomGenerator;

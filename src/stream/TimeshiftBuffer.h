@@ -10,6 +10,7 @@
 #include "IManageDemuxPacket.h"
 #include "TimeshiftSegment.h"
 
+#include <atomic>
 #include <chrono>
 #include <map>
 #include <memory>
@@ -45,6 +46,7 @@ public:
   void Finish();
   bool Seek(double timeMs);
   void SetPaused(bool paused);
+  void SetRecovering(bool recovering) { m_recovering = recovering; }
 
   bool Start(const std::string& streamId);
 
@@ -108,6 +110,10 @@ private:
 
   bool m_readingInitialPackets = true;
   bool m_finished = false;
+  // Set by TimeshiftStream::RecoverSource while re-syncing the source; gates the ReadPacket
+  // live-edge branch so it does not fabricate .seg successor files on disk while the writer is
+  // stalled. Atomic: written by the DoReadWrite thread, read by the core DemuxRead thread.
+  std::atomic<bool> m_recovering{false};
 
   kodi::vfs::CFile m_segmentIndexFileHandle;
 

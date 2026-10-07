@@ -75,6 +75,7 @@ bool TimeshiftBuffer::Start(const std::string& streamId)
   // searchValue * SEGMENT_INDEX_FILE_LINE_LENGTH), so leaving a stale m_currentSegmentIndex
   // would make every lookup after a restart land on the wrong line.
   m_finished = false;
+  m_recovering = false;
   m_currentSegmentIndex = 0;
   m_segmentTotalCount = 0;
   m_earliestOnDiskSegmentId = 0;
@@ -267,7 +268,7 @@ DEMUX_PACKET* TimeshiftBuffer::ReadPacket()
       // making one here is not harmless: the TimeshiftSegment constructor creates the .seg file
       // and ForceLoadSegment/LoadSegment marks it m_completed unconditionally, so every
       // subsequent call would repeat it - one file per call, forever.
-      if (!m_readSegment && !m_finished)
+      if (!m_readSegment && !m_finished && !m_recovering)
       {
         m_readSegment = std::make_shared<TimeshiftSegment>(m_demuxPacketManager, m_streamId, m_previousReadSegment->GetSegmentId() + 1, m_timeshiftBufferPath);
         m_readSegment->ForceLoadSegment();
