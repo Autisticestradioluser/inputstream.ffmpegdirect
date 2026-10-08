@@ -121,12 +121,20 @@ void TimeshiftStream::DoReadWrite()
 
     if (pPacket)
     {
+      // Zero-size packets (EAGAIN/bReturnEmpty at FFmpegStream.cpp:470-471,
+      // STREAMCHANGE at FFmpegStream.cpp:379) carry no media and must NOT reset the
+      // 30s idle timer. AddPacket() still must receive every non-null packet —
+      // TimeshiftSegment::AddPacket (TimeshiftSegment.cpp:79) frees it, and
+      // STREAMCHANGE must reach core via ReadPacket. Capture the payload flag BEFORE
+      // AddPacket (it frees pPacket internally), then gate only the timer on it.
+      const bool hasMedia = pPacket->iSize > 0;
       {
         std::lock_guard<std::mutex> lock(m_mutex);
         m_timeshiftBuffer.AddPacket(pPacket);
       }
-      lastPacketTime = std::chrono::steady_clock::now();
       seenData = true;
+      if (hasMedia)
+        lastPacketTime = std::chrono::steady_clock::now();
     }
     else if (seenData && std::chrono::steady_clock::now() - lastPacketTime >= SOURCE_IDLE_TIMEOUT)
     {
@@ -173,9 +181,11 @@ bool TimeshiftStream::RecoverSource(int maxAttempts, int perAttemptMs)
         "%s - Source idle - attempting in-place reconnect (attempt %d of %d, buffer retained)",
         __FUNCTION__, attempt, maxAttempts);
 
-    // Light reconnect: rebind the curl handle to the surviving stream URL and flush
-    // ffmpeg's parser/decoder state, WITHOUT tearing down m_pFormatContext, m_streams or
-    // m_timeshiftBuffer. Dispose()/Open(false)/CreateStreams/Start are deliberately skipped
+    // Light reconnect: flush ffmpeg's parser/decoder state WITHOUT tearing down
+    // m_pFormatContext, m_streams or m_timeshiftBuffer. Re-connecting the curl handle is
+    // intentionally NOT done here — m_curlInput is a base CurlInput (see the note below) and
+    // CCurlFile's own auto-reconnect fires inside the probe. Dispose()/Open(false)/CreateStreams/Start
+    // are deliberately skipped
     // - each one destroys state that a fresh re-open would land on live:
     //   - Dispose() frees m_ioContext / m_pFormatContext (FFmpegStream.cpp:658-661)
     //   - Open(false) -> CreateStreams reassigns every DemuxStream::uniqueId
@@ -185,9 +195,18 @@ bool TimeshiftStream::RecoverSource(int maxAttempts, int perAttemptMs)
     // successor .seg files at its live-edge branch while the writer is stalled.
     m_timeshiftBuffer.SetRecovering(true);
 
-    m_curlInput->SetFilename(m_streamUrl);
-    m_curlInput->Reset(); // CurlCatchupInput::Reset re-opens m_pFile; the existing AVIOContext
-                          // (m_pFormatContext->pb == m_ioContext) keeps routing reads to it.
+    // m_curlInput is a base CurlInput — TimeshiftStream uses the 3-arg FFmpegStream ctor
+    // (TimeshiftStream.cpp:30 -> FFmpegStream.cpp:128-129), NOT CurlCatchupInput — so
+    // Reset() dispatches to CurlInput::Reset(), a no-op (CurlInput.h:38). The byte-0
+    // Close()+Open() lives only in CurlCatchupInput::Reset() (CurlCatchupInput.cpp:14-22),
+    // reachable solely via FFmpegCatchupStream. kodi.log shows 0 "Closing and opening
+    // stream" matches. m_filename was already set during Open() (FFmpegStream.cpp:177) and
+    // stays valid. Recovery relies on CCurlFile's own auto-reconnect, which fires inside
+    // FillBuffer during the probe below (CurlFile.cpp:1761-1887) and preserves m_filePos
+    // (CurlFile.cpp:373-389) — no byte-0 re-read, so the stream id and uniqueId stay
+    // untouched. Do NOT rebind m_curlInput to CurlCatchupInput: with seekable=0
+    // (FFmpegStream.cpp:1014) Open() has no offset and would restart at byte 0, re-feeding
+    // PAT/PMT/early PTS and re-running CreateStreams (FFmpegStream.cpp:2211) = the jolt.
     if (m_pFormatContext && m_pFormatContext->pb)
     {
       m_pFormatContext->pb->eof_reached = 0;
@@ -199,7 +218,9 @@ bool TimeshiftStream::RecoverSource(int maxAttempts, int perAttemptMs)
     m_pkt.result = -1;
     av_packet_unref(&m_pkt.pkt);
 
-    m_timeshiftBuffer.SetRecovering(false);
+    // NOTE: SetRecovering(false) is deliberately NOT set here. It is set on every exit
+    // path inside the probe loop below, so fabrication stays blocked at
+    // TimeshiftBuffer.cpp:271 through the whole 2s probe window.
 
     // Confirm the source is actually back by pulling a real packet within the window.
     // A genuine media packet carries payload (iSize > 0); EAGAIN/empty/STREAMCHANGE packets
@@ -211,19 +232,39 @@ bool TimeshiftStream::RecoverSource(int maxAttempts, int perAttemptMs)
     while (std::chrono::steady_clock::now() < deadline && m_running)
     {
       if (DemuxAborted())
+      {
+        m_timeshiftBuffer.SetRecovering(false); // unblock ReadPacket:271 fabrication on abort
         return false; // external abort (seek/flush/close) - abort recovery, let DoReadWrite drop out
+      }
 
       DEMUX_PACKET* probe = FFmpegStream::DemuxRead();
-      if (probe && probe->iSize > 0)
+      if (!probe)
+      {
+        // nullptr => AVERROR_EOF or another negative result (m_pkt.result < 0): a dead
+        // source, EOF, or a fatal CCurlFile state (e.g. DNS curl-6 -> FILLBUFFER_FAIL;
+        // CURL_COULDNT_RESOLVE_HOST is not transient per CurlFile.cpp:169-174). m_bLastError
+        // persists across FillBuffer calls, so re-probing within this window cannot help.
+        // Fail fast instead of burning the 2s window (3 x 2s = the 6s seen in kodi.log).
+        m_timeshiftBuffer.SetRecovering(false);
+        return false;
+      }
+      if (probe->iSize > 0)
       {
         {
           std::lock_guard<std::mutex> lock(m_mutex); // TimeshiftStream's own m_mutex (TimeshiftStream.h:58)
           m_timeshiftBuffer.AddPacket(probe);
         }
+        m_timeshiftBuffer.SetRecovering(false); // confirmed live data; resume normal read path
         return true;
       }
+      // Zero-size probe (EAGAIN/STREAMCHANGE): transient, keep polling. Free it — previously
+      // leaked one DEMUX_PACKET per EAGAIN iteration (m_demuxPacketManager via BaseStream.h:63).
+      m_demuxPacketManager->FreeDemuxPacketFromInputStreamAPI(probe);
       std::this_thread::sleep_for(std::chrono::milliseconds(50));
     }
+    // Probe window exhausted without a media packet: source still dead. Reset before the
+    // next for-loop attempt so the next iteration's SetRecovering(true) starts from false.
+    m_timeshiftBuffer.SetRecovering(false);
   }
 
   return false;
