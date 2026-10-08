@@ -262,11 +262,17 @@ bool TimeshiftStream::RecoverSource(int maxAttempts, int perAttemptMs)
       m_demuxPacketManager->FreeDemuxPacketFromInputStreamAPI(probe);
       std::this_thread::sleep_for(std::chrono::milliseconds(50));
     }
-    // Probe window exhausted without a media packet: source still dead. Reset before the
-    // next for-loop attempt so the next iteration's SetRecovering(true) starts from false.
-    m_timeshiftBuffer.SetRecovering(false);
+    // Probe window exhausted for THIS attempt: retry. Deliberately do NOT clear m_recovering
+    // here — it must stay true across the for-loop boundary so ReadPacket() cannot fabricate a
+    // successor .seg at TimeshiftBuffer.cpp:271 during the inter-attempt window while the writer
+    // is stalled (the reader thread in TimeshiftStream::DemuxRead polls every 10ms and can reach
+    // the live edge here). m_recovering is cleared only on terminal exits: nullptr/success/abort
+    // (the returns above) or the final return below. See the invariant asserted in recovery-sim.cpp.
   }
 
+  // All attempts exhausted: the source is dead. Clear m_recovering once, on the terminal exit,
+  // so the buffer is neutral before Finish() tears the stream down.
+  m_timeshiftBuffer.SetRecovering(false);
   return false;
 }
 
