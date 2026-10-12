@@ -36,6 +36,15 @@ bool CurlInput::IsEOF()
 bool CurlInput::Open(const std::string& filename, const std::string& mimeType, unsigned int flags)
 {
   m_filename = filename;
+  // Tag live/timeshift streams with the reconnect=1 protocol option so CCurlFile's
+  // 416 gate retries in-place at m_filePos != 0 instead of tearing the stream down.
+  // Must use the '|' protocol-option delimiter (not ';'): ';' lands in m_strOptions
+  // which CURL::Get() re-appends to the wire URL unprocessed, leaking into the HTTP
+  // request and breaking proxies (407). '|' routes to m_strProtocolOptions, which
+  // ParseAndCorrectUrl() reads, strips via SetProtocolOptions(""), and Get() omits.
+  // Appended at end so pre-existing ?query strings are preserved.
+  if (m_filename.find("reconnect=") == std::string::npos)
+    m_filename += "|reconnect=1";
   m_mimeType = mimeType;
   m_flags = flags;
 

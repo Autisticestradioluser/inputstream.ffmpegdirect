@@ -139,7 +139,7 @@ void TimeshiftStream::DoReadWrite()
     else if (seenData && std::chrono::steady_clock::now() - lastPacketTime >= SOURCE_IDLE_TIMEOUT)
     {
       Log(LOGLEVEL_WARNING,
-          "%s - Source idle for %d seconds - attempting in-place recovery (buffer retained)",
+          "%s - Source idle for %d seconds - attempting in-place recovery (buffer held, probe)",
           __FUNCTION__, static_cast<int>(SOURCE_IDLE_TIMEOUT.count()));
       if (!RecoverSource(/*maxAttempts=*/3, /*perAttemptMs=*/2000))
       {
@@ -194,6 +194,8 @@ bool TimeshiftStream::RecoverSource(int maxAttempts, int perAttemptMs)
     // Tell the timeshift buffer a recovery is in flight so ReadPacket() does not fabricate
     // successor .seg files at its live-edge branch while the writer is stalled.
     m_timeshiftBuffer.SetRecovering(true);
+    Log(LOGLEVEL_DEBUG, "%s - SetRecovering(true): blocking TimeshiftBuffer.cpp:271 fabrication during probe",
+        __FUNCTION__);
 
     // m_curlInput is a base CurlInput — TimeshiftStream uses the 3-arg FFmpegStream ctor
     // (TimeshiftStream.cpp:30 -> FFmpegStream.cpp:128-129), NOT CurlCatchupInput — so
@@ -238,15 +240,28 @@ bool TimeshiftStream::RecoverSource(int maxAttempts, int perAttemptMs)
       }
 
       DEMUX_PACKET* probe = FFmpegStream::DemuxRead();
+      Log(LOGLEVEL_DEBUG, "%s - probe attempt %d/%d, m_pkt.result=%d",
+          __FUNCTION__, attempt, maxAttempts, m_pkt.result);
       if (!probe)
       {
-        // nullptr => AVERROR_EOF or another negative result (m_pkt.result < 0): a dead
-        // source, EOF, or a fatal CCurlFile state (e.g. DNS curl-6 -> FILLBUFFER_FAIL;
-        // CURL_COULDNT_RESOLVE_HOST is not transient per CurlFile.cpp:169-174). m_bLastError
-        // persists across FillBuffer calls, so re-probing within this window cannot help.
-        // Fail fast instead of burning the 2s window (3 x 2s = the 6s seen in kodi.log).
-        m_timeshiftBuffer.SetRecovering(false);
-        return false;
+        // nullptr distinguishes AVERROR_EOF (real end-of-stream, DVDFile.cpp:320) from -1
+        // (transient curl error e.g. HTTP 416 on reconnect: CurlFile.cpp:1849). m_pkt.result
+        // is public (FFmpegStream.h:190); DemuxRead preserves AVERROR_EOF (FFmpegStream.cpp:343)
+        // but DemuxFlush resets other negatives to -1 (FFmpegStream.cpp:297).
+        if (m_pkt.result == AVERROR_EOF)
+        {
+          Log(LOGLEVEL_INFO, "%s - probe: AVERROR_EOF, source exhausted -> Finish()",
+              __FUNCTION__);
+          m_timeshiftBuffer.SetRecovering(false);
+          return false;
+        }
+        // m_pkt.result == -1: transient (416/DNS/partial). Hold m_recovering so the
+        // TimeshiftBuffer.cpp:271 fabrication gate stays closed while core CurlFile retries
+        // the 416 range (EDIT 5-A); reuse the inter-attempt backoff below.
+        Log(LOGLEVEL_WARNING, "%s - probe: transient %d (416/DNS/partial), retrying in-place",
+            __FUNCTION__, m_pkt.result);
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        continue;
       }
       if (probe->iSize > 0)
       {
