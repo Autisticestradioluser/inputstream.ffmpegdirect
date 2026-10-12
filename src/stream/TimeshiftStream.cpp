@@ -244,10 +244,12 @@ bool TimeshiftStream::RecoverSource(int maxAttempts, int perAttemptMs)
           __FUNCTION__, attempt, maxAttempts, m_pkt.result);
       if (!probe)
       {
-        // nullptr distinguishes AVERROR_EOF (real end-of-stream, DVDFile.cpp:320) from -1
-        // (transient curl error e.g. HTTP 416 on reconnect: CurlFile.cpp:1849). m_pkt.result
-        // is public (FFmpegStream.h:190); DemuxRead preserves AVERROR_EOF (FFmpegStream.cpp:343)
-        // but DemuxFlush resets other negatives to -1 (FFmpegStream.cpp:297).
+        // nullptr distinguishes AVERROR_EOF (real end-of-stream, dvd_file_read
+        // returning AVERROR_EOF at FFmpegStream.cpp:111) from -1 (transient curl
+        // error e.g. HTTP 416 on reconnect: CurlFile.cpp:1850). m_pkt.result is
+        // public (FFmpegStream.h:190); DemuxRead preserves AVERROR_EOF
+        // (FFmpegStream.cpp:343) but DemuxFlush resets other negatives to -1
+        // (FFmpegStream.cpp:297).
         if (m_pkt.result == AVERROR_EOF)
         {
           Log(LOGLEVEL_INFO, "%s - probe: AVERROR_EOF, source exhausted -> Finish()",
