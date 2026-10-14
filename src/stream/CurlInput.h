@@ -35,7 +35,7 @@ public:
   std::string& GetContent() { return m_content; };
   std::string& GetFilename() { return m_filename; };
   void SetFilename(const std::string& filename) { m_filename = filename; };
-  virtual void Reset() {};
+  virtual void Reset();
 
 protected:
   kodi::vfs::CFile* m_pFile = nullptr;

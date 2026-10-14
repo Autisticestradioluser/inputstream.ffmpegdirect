@@ -117,6 +117,15 @@ void CurlInput::Close()
   m_eof = true;
 }
 
+void CurlInput::Reset()
+{
+  Log(LOGLEVEL_DEBUG, "%s - Re-establishing curl connection (Close + Open)", __FUNCTION__);
+  if (m_filename.find("connection-timeout=") == std::string::npos)
+    m_filename += "&connection-timeout=2";
+  Close();
+  Open(m_filename, m_mimeType, m_flags);
+}
+
 int CurlInput::Read(uint8_t* buf, int buf_size)
 {
   if (!m_pFile) return -1;

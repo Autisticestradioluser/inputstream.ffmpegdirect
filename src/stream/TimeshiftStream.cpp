@@ -197,18 +197,17 @@ bool TimeshiftStream::RecoverSource(int maxAttempts, int perAttemptMs)
     Log(LOGLEVEL_DEBUG, "%s - SetRecovering(true): blocking TimeshiftBuffer.cpp:271 fabrication during probe",
         __FUNCTION__);
 
-    // m_curlInput is a base CurlInput — TimeshiftStream uses the 3-arg FFmpegStream ctor
-    // (TimeshiftStream.cpp:30 -> FFmpegStream.cpp:128-129), NOT CurlCatchupInput — so
-    // Reset() dispatches to CurlInput::Reset(), a no-op (CurlInput.h:38). The byte-0
-    // Close()+Open() lives only in CurlCatchupInput::Reset() (CurlCatchupInput.cpp:14-22),
-    // reachable solely via FFmpegCatchupStream. kodi.log shows 0 "Closing and opening
-    // stream" matches. m_filename was already set during Open() (FFmpegStream.cpp:177) and
-    // stays valid. Recovery relies on CCurlFile's own auto-reconnect, which fires inside
-    // FillBuffer during the probe below (CurlFile.cpp:1761-1887) and preserves m_filePos
-    // (CurlFile.cpp:373-389) — no byte-0 re-read, so the stream id and uniqueId stay
-    // untouched. Do NOT rebind m_curlInput to CurlCatchupInput: with seekable=0
-    // (FFmpegStream.cpp:1014) Open() has no offset and would restart at byte 0, re-feeding
-    // PAT/PMT/early PTS and re-running CreateStreams (FFmpegStream.cpp:2211) = the jolt.
+    // Re-establish the curl connection — the previous one may have been closed
+    // by the server (genuine EOF, not a 416). avformat_flush alone does not
+    // re-open the URL handle: CurlInput wraps kodi::vfs::CFile which holds the
+    // CCurlFile handle; a dead connection cannot be recovered by flush alone.
+    // Reset() calls Close()+Open() on CurlInput, creating a new CFile/CCurlFile
+    // with a fresh connection at byte 0. For a .ts live segment this is correct
+    // — the server serves the latest data from the start of the segment.
+    // EDIT 5-A (CCurlFile 416 gate) still works: the new connection also carries
+    // |reconnect=1, so a 416 on reconnect still retries in-place.
+    m_curlInput->Reset();
+
     if (m_pFormatContext && m_pFormatContext->pb)
     {
       m_pFormatContext->pb->eof_reached = 0;
@@ -244,24 +243,23 @@ bool TimeshiftStream::RecoverSource(int maxAttempts, int perAttemptMs)
           __FUNCTION__, attempt, maxAttempts, m_pkt.result);
       if (!probe)
       {
-        // nullptr distinguishes AVERROR_EOF (real end-of-stream, dvd_file_read
-        // returning AVERROR_EOF at FFmpegStream.cpp:111) from -1 (transient curl
-        // error e.g. HTTP 416 on reconnect: CurlFile.cpp:1850). m_pkt.result is
-        // public (FFmpegStream.h:190); DemuxRead preserves AVERROR_EOF
-        // (FFmpegStream.cpp:343) but DemuxFlush resets other negatives to -1
+        // nullptr distinguishes AVERROR_EOF from -1. After Reset() re-established
+        // the connection (above), AVERROR_EOF means the next segment isn't available
+        // yet (server-side rotation) — transient, not terminal. -1 means a
+        // connection-level error (DNS/timeout/416). Both retry within the 2s window.
+        // m_pkt.result is public (FFmpegStream.h:190); DemuxRead preserves AVERROR_EOF
+        // (FFmpegStream.cpp:343) and DemuxFlush resets other negatives to -1
         // (FFmpegStream.cpp:297).
         if (m_pkt.result == AVERROR_EOF)
         {
-          Log(LOGLEVEL_INFO, "%s - probe: AVERROR_EOF, source exhausted -> Finish()",
+          Log(LOGLEVEL_DEBUG, "%s - probe: AVERROR_EOF, retrying in-place (next segment pending?)",
               __FUNCTION__);
-          m_timeshiftBuffer.SetRecovering(false);
-          return false;
         }
-        // m_pkt.result == -1: transient (416/DNS/partial). Hold m_recovering so the
-        // TimeshiftBuffer.cpp:271 fabrication gate stays closed while core CurlFile retries
-        // the 416 range (EDIT 5-A); reuse the inter-attempt backoff below.
-        Log(LOGLEVEL_WARNING, "%s - probe: transient %d (416/DNS/partial), retrying in-place",
-            __FUNCTION__, m_pkt.result);
+        else
+        {
+          Log(LOGLEVEL_WARNING, "%s - probe: transient %d, retrying in-place",
+              __FUNCTION__, m_pkt.result);
+        }
         std::this_thread::sleep_for(std::chrono::milliseconds(50));
         continue;
       }
