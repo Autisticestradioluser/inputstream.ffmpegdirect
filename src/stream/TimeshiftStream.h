@@ -47,7 +47,7 @@ public:
 private:
   void DoReadWrite();
   bool Start();
-  bool RecoverSource(int maxAttempts, int perAttemptMs);
+  bool RecoverSource();
   std::string GenerateStreamId(const std::string streamUrl);
 
   std::mt19937 m_randomGenerator;
@@ -59,6 +59,8 @@ private:
   std::mutex m_mutex;
 
   double m_demuxSpeed = STREAM_PLAYSPEED_NORMAL;
+
+  std::atomic<bool> m_playbackPaused{false}; // read by RecoverSource (writer thread); written here in DemuxSetSpeed
 
   TimeshiftBuffer m_timeshiftBuffer{m_demuxPacketManager};
 };

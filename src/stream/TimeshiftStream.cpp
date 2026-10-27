@@ -141,7 +141,7 @@ void TimeshiftStream::DoReadWrite()
       Log(LOGLEVEL_WARNING,
           "%s - Source idle for %d seconds - attempting in-place recovery (buffer held, probe)",
           __FUNCTION__, static_cast<int>(SOURCE_IDLE_TIMEOUT.count()));
-      if (!RecoverSource(/*maxAttempts=*/3, /*perAttemptMs=*/2000))
+      if (!RecoverSource())
       {
         // Recovery exhausted: treat as a genuinely-dead source and fall back to the
         // existing end-of-stream path. This keeps core's pvr:// retry (VideoPlayer.cpp)
@@ -173,39 +173,45 @@ void TimeshiftStream::DoReadWrite()
   return;
 }
 
-bool TimeshiftStream::RecoverSource(int maxAttempts, int perAttemptMs)
+bool TimeshiftStream::RecoverSource()
 {
-  for (int attempt = 1; attempt <= maxAttempts && m_running; ++attempt)
+  using Clock = std::chrono::steady_clock;
+  const int64_t kBudgetMs = 120000;          // R1: wall-clock budget of one recovery
+  const int64_t kPauseExtensionMs = 3600000; // R7: while paused, keep going this long in total
+  const int64_t kBackoffFirstMs = 2000;       // R2: first wait after a rejected attempt
+  const int64_t kBackoffCapMs = 10000;        // R2: the wait doubles up to this
+  const int64_t kStopCheckMs = 100;           // R2: re-test the stop flag at least this often
+  const int64_t kProbeWindowMs = 2000;        // EDIT 7: how long one attempt waits for a packet
+  const int64_t kProbeStepMs = 50;            // EDIT 7: sleep between reads inside the window
+
+  const Clock::time_point start = Clock::now();
+  int64_t deadlineMs = kBudgetMs; // counted from start; R7 may move it
+  int64_t backoffMs = kBackoffFirstMs;
+  int attempts = 0;
+  int rejected = 0;
+  bool recovered = false;
+  bool stopped = false;
+
+  m_timeshiftBuffer.SetRecovering(true); // R3: true from here until this function returns
+  Log(LOGLEVEL_DEBUG, "%s - SetRecovering(true): blocking TimeshiftBuffer.cpp:271 fabrication during probe", __FUNCTION__);
+
+  while (!recovered && !stopped)
   {
-    Log(LOGLEVEL_DEBUG,
-        "%s - Source idle - attempting in-place reconnect (attempt %d of %d, buffer retained)",
-        __FUNCTION__, attempt, maxAttempts);
+    if (!m_running) // R11: stream is being closed
+    {
+      stopped = true;
+      break;
+    }
+
+    attempts++;
+    int64_t usedMs = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - start).count();
+    Log(LOGLEVEL_DEBUG, "%s - Source idle - attempting in-place reconnect (attempt %d, %lld ms of %lld ms budget used)", __FUNCTION__, attempts, static_cast<long long>(usedMs), static_cast<long long>(kBudgetMs));
 
     // Light reconnect: flush ffmpeg's parser/decoder state WITHOUT tearing down
-    // m_pFormatContext, m_streams or m_timeshiftBuffer. Re-connecting the curl handle is
-    // intentionally NOT done here — m_curlInput is a base CurlInput (see the note below) and
-    // CCurlFile's own auto-reconnect fires inside the probe. Dispose()/Open(false)/CreateStreams/Start
-    // are deliberately skipped
-    // - each one destroys state that a fresh re-open would land on live:
-    //   - Dispose() frees m_ioContext / m_pFormatContext (FFmpegStream.cpp:658-661)
-    //   - Open(false) -> CreateStreams reassigns every DemuxStream::uniqueId
-    //     (FFmpegStream.cpp:2211), breaking core's cached stream routing
-    //   - Start() mints a new TimeshiftBuffer (Segment ID: 0, new stream id) -> the jolt
-    // Tell the timeshift buffer a recovery is in flight so ReadPacket() does not fabricate
-    // successor .seg files at its live-edge branch while the writer is stalled.
-    m_timeshiftBuffer.SetRecovering(true);
-    Log(LOGLEVEL_DEBUG, "%s - SetRecovering(true): blocking TimeshiftBuffer.cpp:271 fabrication during probe",
-        __FUNCTION__);
-
-    // Re-establish the curl connection — the previous one may have been closed
-    // by the server (genuine EOF, not a 416). avformat_flush alone does not
-    // re-open the URL handle: CurlInput wraps kodi::vfs::CFile which holds the
-    // CCurlFile handle; a dead connection cannot be recovered by flush alone.
-    // Reset() calls Close()+Open() on CurlInput, creating a new CFile/CCurlFile
-    // with a fresh connection at byte 0. For a .ts live segment this is correct
-    // — the server serves the latest data from the start of the segment.
-    // EDIT 5-A (CCurlFile 416 gate) still works: the new connection also carries
-    // |reconnect=1, so a 416 on reconnect still retries in-place.
+    // m_pFormatContext, m_streams or m_timeshiftBuffer. Same calls in the same order as EDIT 7:
+    // Reset() + avio_flush + avformat_flush + m_pkt reset. No Dispose()/Open()/Start() --
+    // each destroys live state: Dispose() frees m_pFormatContext (FFmpegStream.cpp:658-661),
+    // Open() reassigns uniqueIds (FFmpegStream.cpp:2211), Start() mints a new TimeshiftBuffer.
     m_curlInput->Reset();
 
     if (m_pFormatContext && m_pFormatContext->pb)
@@ -219,75 +225,109 @@ bool TimeshiftStream::RecoverSource(int maxAttempts, int perAttemptMs)
     m_pkt.result = -1;
     av_packet_unref(&m_pkt.pkt);
 
-    // NOTE: SetRecovering(false) is deliberately NOT set here. It is set on every exit
-    // path inside the probe loop below, so fabrication stays blocked at
-    // TimeshiftBuffer.cpp:271 through the whole 2s probe window.
-
     // Confirm the source is actually back by pulling a real packet within the window.
     // A genuine media packet carries payload (iSize > 0); EAGAIN/empty/STREAMCHANGE packets
     // come back zero-size, so they must not count as recovery - otherwise a permanently dead
     // source would retry forever and never reach the Finish() that core's pvr:// backstop
     // relies on. A real packet is re-injected so playback continues seamlessly; the main
     // DoReadWrite() loop then picks up the following packet on its next pass.
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(perAttemptMs);
-    while (std::chrono::steady_clock::now() < deadline && m_running)
+    for (int64_t waited = 0; waited < kProbeWindowMs; waited += kProbeStepMs)
     {
+      if (!m_running) // R11: stream is being closed during probe
+      {
+        stopped = true;
+        break;
+      }
       if (DemuxAborted())
       {
-        m_timeshiftBuffer.SetRecovering(false); // unblock ReadPacket:271 fabrication on abort
-        return false; // external abort (seek/flush/close) - abort recovery, let DoReadWrite drop out
+        m_timeshiftBuffer.SetRecovering(false);
+        return false; // external abort (seek/flush) - abort recovery, let DoReadWrite drop out
       }
 
       DEMUX_PACKET* probe = FFmpegStream::DemuxRead();
-      Log(LOGLEVEL_DEBUG, "%s - probe attempt %d/%d, m_pkt.result=%d",
-          __FUNCTION__, attempt, maxAttempts, m_pkt.result);
+      Log(LOGLEVEL_DEBUG, "%s - probe attempt %d, m_pkt.result=%d", __FUNCTION__, attempts, m_pkt.result); // R12
       if (!probe)
       {
         // nullptr distinguishes AVERROR_EOF from -1. After Reset() re-established
         // the connection (above), AVERROR_EOF means the next segment isn't available
-        // yet (server-side rotation) — transient, not terminal. -1 means a
-        // connection-level error (DNS/timeout/416). Both retry within the 2s window.
-        // m_pkt.result is public (FFmpegStream.h:190); DemuxRead preserves AVERROR_EOF
-        // (FFmpegStream.cpp:343) and DemuxFlush resets other negatives to -1
-        // (FFmpegStream.cpp:297).
+        // yet (server-side rotation) -- transient, not terminal. -1 means a
+        // connection-level error (DNS/timeout/416). Both retry within the window.
+        // m_pkt.result is public (FFmpegStream.h:193); DemuxRead preserves AVERROR_EOF
+        // (FFmpegStream.cpp:343) and DemuxFlush resets other negatives to -1 (FFmpegStream.cpp:297).
         if (m_pkt.result == AVERROR_EOF)
         {
-          Log(LOGLEVEL_DEBUG, "%s - probe: AVERROR_EOF, retrying in-place (next segment pending?)",
-              __FUNCTION__);
+          Log(LOGLEVEL_DEBUG, "%s - probe: AVERROR_EOF, retrying in-place (next segment pending?)", __FUNCTION__);
         }
         else
         {
-          Log(LOGLEVEL_WARNING, "%s - probe: transient %d, retrying in-place",
-              __FUNCTION__, m_pkt.result);
+          Log(LOGLEVEL_WARNING, "%s - probe: transient %d, retrying in-place", __FUNCTION__, m_pkt.result);
         }
-        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        std::this_thread::sleep_for(std::chrono::milliseconds(kProbeStepMs));
         continue;
       }
       if (probe->iSize > 0)
       {
         {
-          std::lock_guard<std::mutex> lock(m_mutex); // TimeshiftStream's own m_mutex (TimeshiftStream.h:58)
+          std::lock_guard<std::mutex> lock(m_mutex); // TimeshiftStream's own m_mutex (TimeshiftStream.h:59)
           m_timeshiftBuffer.AddPacket(probe);
         }
-        m_timeshiftBuffer.SetRecovering(false); // confirmed live data; resume normal read path
-        return true;
+        recovered = true;
+        break;
       }
-      // Zero-size probe (EAGAIN/STREAMCHANGE): transient, keep polling. Free it — previously
+      // Zero-size probe (EAGAIN/STREAMCHANGE): transient, keep polling. Free it -- previously
       // leaked one DEMUX_PACKET per EAGAIN iteration (m_demuxPacketManager via BaseStream.h:63).
       m_demuxPacketManager->FreeDemuxPacketFromInputStreamAPI(probe);
-      std::this_thread::sleep_for(std::chrono::milliseconds(50));
+      std::this_thread::sleep_for(std::chrono::milliseconds(kProbeStepMs));
     }
-    // Probe window exhausted for THIS attempt: retry. Deliberately do NOT clear m_recovering
-    // here — it must stay true across the for-loop boundary so ReadPacket() cannot fabricate a
-    // successor .seg at TimeshiftBuffer.cpp:271 during the inter-attempt window while the writer
-    // is stalled (the reader thread in TimeshiftStream::DemuxRead polls every 10ms and can reach
-    // the live edge here). m_recovering is cleared only on terminal exits: nullptr/success/abort
-    // (the returns above) or the final return below. See the invariant asserted in recovery-sim.cpp.
+    if (recovered || stopped)
+      break;
+
+    // No media packet within the probe window: the attempt is rejected (R4).
+    rejected++;
+    usedMs = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - start).count();
+    if (usedMs >= deadlineMs)
+    {
+      if (m_playbackPaused.load() && usedMs < kPauseExtensionMs)
+        deadlineMs = usedMs + kBudgetMs; // R7: paused, so the buffer is not being watched
+      else
+        break; // R6: give up (logged below)
+    }
+    // R2: never sleep past the deadline. Backoff sleeps do not advance the budget.
+    int64_t waitMs = backoffMs;
+    int64_t remaining = deadlineMs - usedMs;
+    if (waitMs > remaining)
+      waitMs = remaining;
+    Log(LOGLEVEL_INFO, "%s - reconnect rejected (attempt %d), backing off %lld ms (%lld ms of %lld ms budget used)", __FUNCTION__, attempts, static_cast<long long>(waitMs), static_cast<long long>(usedMs), static_cast<long long>(kBudgetMs));
+    for (int64_t left = waitMs; left > 0; )
+    {
+      if (!m_running) // R11: stream is being closed during backoff
+      {
+        stopped = true;
+        break;
+      }
+      const int64_t slice = left < kStopCheckMs ? left : kStopCheckMs;
+      std::this_thread::sleep_for(std::chrono::milliseconds(slice));
+      left -= slice;
+    }
+    // R2: double the backoff, capped.
+    backoffMs = backoffMs * 2;
+    if (backoffMs > kBackoffCapMs)
+      backoffMs = kBackoffCapMs;
   }
 
-  // All attempts exhausted: the source is dead. Clear m_recovering once, on the terminal exit,
-  // so the buffer is neutral before Finish() tears the stream down.
-  m_timeshiftBuffer.SetRecovering(false);
+  const int64_t totalMs = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - start).count();
+  m_timeshiftBuffer.SetRecovering(false); // R3: every terminal exit that reaches here passes through once
+  if (recovered)
+  {
+    Log(LOGLEVEL_INFO, "%s - recovered after %d attempt(s) in %lld ms (%d rejected)", __FUNCTION__, attempts, static_cast<long long>(totalMs), rejected);
+    return true;
+  }
+  if (stopped)
+  {
+    Log(LOGLEVEL_INFO, "%s - stopped after %d attempt(s) in %lld ms (stream closing)", __FUNCTION__, attempts, static_cast<long long>(totalMs));
+    return false;
+  }
+  Log(LOGLEVEL_WARNING, "%s - giving up after %d attempt(s) in %lld ms (budget %lld ms, paused=%d)", __FUNCTION__, attempts, static_cast<long long>(totalMs), static_cast<long long>(kBudgetMs), m_playbackPaused.load() ? 1 : 0);
   return false;
 }
 
@@ -333,10 +373,13 @@ void TimeshiftStream::DemuxSetSpeed(int speed)
 {
   Log(LOGLEVEL_DEBUG, "%s - DemuxSetSpeed %d", __FUNCTION__, speed);
 
+  const bool willPause = (speed == STREAM_PLAYSPEED_PAUSE);
   if (m_demuxSpeed == STREAM_PLAYSPEED_PAUSE && speed != STREAM_PLAYSPEED_PAUSE)
     m_timeshiftBuffer.SetPaused(false); // Resume Playback
   else if (m_demuxSpeed != STREAM_PLAYSPEED_PAUSE && speed == STREAM_PLAYSPEED_PAUSE)
     m_timeshiftBuffer.SetPaused(true); // Pause Playback
+
+  m_playbackPaused.store(willPause);
 
   m_demuxSpeed = speed;
 }
