@@ -187,25 +187,37 @@ void TimeshiftBuffer::RemoveOldestInMemoryAndOnDiskSegments()
 
   Log(LOGLEVEL_DEBUG, "%s - Removed oldest in memory segment with ID: %d", __FUNCTION__, oldFirstSegment->GetSegmentId());
 
+  // Eviction only removes segments the reader has fully passed — never the segment
+  // containing the reader's current position. The +TIMESHIFT_SEGMENT_LENGTH_SECS
+  // margin ensures m_currentDemuxTimeIndex is at least one full segment ahead
+  // before we evict the segment that m_minOnDiskSeekTimeIndex points at. Without
+  // this, a stale m_currentDemuxTimeIndex (frozen during a long pause) can evict
+  // the exact segment the reader is sitting in, then a catch-up seek to a PTS
+  // inside that segment fails because the .seg file was deleted.
   if (m_enableOnDiskSegmentLimit && !m_paused &&
       m_segmentTotalCount > m_maxOnDiskSegments &&
-      m_currentDemuxTimeIndex > m_minOnDiskSeekTimeIndex)
+      m_currentDemuxTimeIndex >= m_minOnDiskSeekTimeIndex + TIMESHIFT_SEGMENT_LENGTH_SECS)
   {
-    while (m_segmentTotalCount > m_maxOnDiskSegments && m_currentDemuxTimeIndex > m_minOnDiskSeekTimeIndex)
+    while (m_segmentTotalCount > m_maxOnDiskSegments &&
+           m_currentDemuxTimeIndex >= m_minOnDiskSeekTimeIndex + TIMESHIFT_SEGMENT_LENGTH_SECS)
     {
       std::string segmentFilename = StringUtils::Format("%s-%08d.seg", m_streamId.c_str(), m_earliestOnDiskSegmentId);
       if (kodi::vfs::FileExists(m_timeshiftBufferPath + "/" + segmentFilename))
       {
         kodi::vfs::DeleteFile(m_timeshiftBufferPath + "/" + segmentFilename);
         Log(LOGLEVEL_DEBUG, "%s - Removed oldest on disk segment with ID: %d - currentDemuxTimeSeconds: %d, min on disk time: %d", __FUNCTION__, m_earliestOnDiskSegmentId, m_currentDemuxTimeIndex, m_minOnDiskSeekTimeIndex);
-        m_earliestOnDiskSegmentId++;
-        m_segmentTotalCount--;
-
-        SegmentIndexOnDiskEntry indexEntry = SearchOnDiskIndex(SegmentIndexSearchBy::SEGMENT_ID, m_earliestOnDiskSegmentId);
-
-        if (indexEntry.m_segmentId >= 0)
-          m_minOnDiskSeekTimeIndex = indexEntry.m_timeIndexStart;
       }
+      else
+      {
+        Log(LOGLEVEL_DEBUG, "%s - On disk segment ID: %d already gone (stale .idx entry)", __FUNCTION__, m_earliestOnDiskSegmentId);
+      }
+      m_earliestOnDiskSegmentId++;
+      m_segmentTotalCount--;
+
+      SegmentIndexOnDiskEntry indexEntry = SearchOnDiskIndex(SegmentIndexSearchBy::SEGMENT_ID, m_earliestOnDiskSegmentId);
+
+      if (indexEntry.m_segmentId >= 0)
+        m_minOnDiskSeekTimeIndex = indexEntry.m_timeIndexStart;
     }
   }
 }
@@ -353,6 +365,17 @@ bool TimeshiftBuffer::Seek(double timeMs)
   if (seekSeconds < 0)
       seekSeconds = m_minOnDiskSeekTimeIndex;
 
+  // Guard against seeking into already-evicted on-disk segments. If the target
+  // time is before the earliest on-disk segment, the .seg file was deleted and
+  // the .idx entry is stale. Return false rather than searching the index and
+  // failing silently (the user gets no feedback and core treats it as a jolt).
+  if (seekSeconds < m_minOnDiskSeekTimeIndex)
+  {
+    Log(LOGLEVEL_WARNING, "%s - Seek target %d is before earliest on-disk segment %d, cannot seek",
+        __FUNCTION__, seekSeconds, m_minOnDiskSeekTimeIndex);
+    return false;
+  }
+
   if (seekSeconds >= m_minInMemorySeekTimeIndex)
   {
     auto seekSegmentIndex = m_segmentTimeIndexMap.upper_bound(seekSeconds);
@@ -369,7 +392,13 @@ bool TimeshiftBuffer::Seek(double timeMs)
 
     m_readSegment->LoadSegment();
     if (m_readSegment->Seek(timeMs))
+    {
+      // Update the reader position so eviction logic tracks the actual seek target,
+      // not the stale pre-seek PTS. Without this, eviction could remove segments
+      // behind the new read position after a backward seek.
+      m_currentDemuxTimeIndex = seekSeconds;
       return true;
+    }
   }
   else // We need to find the segment in the index file as it's not in memory
   {
@@ -383,6 +412,9 @@ bool TimeshiftBuffer::Seek(double timeMs)
       {
         m_readSegment = std::make_shared<TimeshiftSegment>(m_demuxPacketManager, m_streamId, indexEntry.m_segmentId, m_timeshiftBufferPath);
         m_readSegment->ForceLoadSegment();
+        // Same m_currentDemuxTimeIndex update as the in-memory path, for correctness
+        // after backward seeks that land on disk.
+        m_currentDemuxTimeIndex = seekSeconds;
         return true;
       }
     }
@@ -416,12 +448,12 @@ SegmentIndexOnDiskEntry TimeshiftBuffer::SearchOnDiskIndex(const SegmentIndexSea
   SegmentIndexOnDiskEntry entry;
 
   int seekStart = 0;
-  // Here we calulate an exact line number for segment id search
-  // and a definitely below line number for time index searches
+  // Here we calculate an exact byte offset for segment id search
+  // and a lower-bound byte offset for time index searches
   if (segmentIndexSearchBy == SegmentIndexSearchBy::SEGMENT_ID)
     seekStart = searchValue * SEGMENT_INDEX_FILE_LINE_LENGTH;
   else if (segmentIndexSearchBy == SegmentIndexSearchBy::TIME_INDEX)
-    seekStart = searchValue / TIMESHIFT_SEGMENT_LENGTH_SECS;
+    seekStart = (searchValue / TIMESHIFT_SEGMENT_LENGTH_SECS) * SEGMENT_INDEX_FILE_LINE_LENGTH;
 
   kodi::vfs::CFile readFileHandle;
   if (readFileHandle.OpenFile(m_segmentIndexFilePath, ADDON_READ_NO_CACHE))
