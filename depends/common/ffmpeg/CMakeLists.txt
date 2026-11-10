@@ -71,6 +71,9 @@ if(NOT WIN32)
     elseif(ANDROID_ABI STREQUAL armeabi-v7a)
       list(APPEND EXTRA_CONF --extra-cflags=--target=armv7a-none-linux-androideabi21
                              --extra-ldflags=--target=armv7a-none-linux-androideabi21)
+    elseif(ANDROID_ABI STREQUAL x86_64)
+      list(APPEND EXTRA_CONF --extra-cflags=--target=x86_64-none-linux-android21
+                             --extra-ldflags=--target=x86_64-none-linux-android21)
     endif()
   endif()
 
