@@ -5,6 +5,37 @@ if(NOT CPU AND CMAKE_SYSTEM_PROCESSOR)
   set(CPU ${CMAKE_SYSTEM_PROCESSOR})
 endif()
 
+# The addon build context has no NDKROOT/HOST from Kodi's core depends
+# machinery (tools/depends/target/Toolchain.cmake.in sets them there
+# only). Default them from the NDK toolchain file's own variable and
+# ANDROID_ABI so Configure's android-* targets receive ANDROID_NDK_ROOT
+# and the sysroot include paths resolve.
+if(NOT NDKROOT)
+  if(CMAKE_ANDROID_NDK)
+    set(NDKROOT ${CMAKE_ANDROID_NDK})
+  else()
+    get_filename_component(_ndk_bin "${CMAKE_C_COMPILER}" DIRECTORY)
+    get_filename_component(NDKROOT "${_ndk_bin}/../../../../.." ABSOLUTE)
+  endif()
+endif()
+# OpenSSL's Configure android_* targets only accept the NDK clang when
+# `which("clang")` resolves inside $NDK/.../prebuilt/, i.e. PATH must start
+# with the llvm prebuilt bin dir. TOOLCHAIN is another core depends variable
+# the addon build context never defines.
+if(NOT TOOLCHAIN)
+  get_filename_component(_ndk_bin "${CMAKE_C_COMPILER}" DIRECTORY)
+  get_filename_component(TOOLCHAIN "${_ndk_bin}/.." ABSOLUTE)
+endif()
+if(NOT HOST AND ANDROID_ABI)
+  if(ANDROID_ABI STREQUAL arm64-v8a)
+    set(HOST aarch64-linux-android)
+  elseif(ANDROID_ABI STREQUAL armeabi-v7a)
+    set(HOST arm-linux-androideabi)
+  elseif(ANDROID_ABI STREQUAL x86_64)
+    set(HOST x86_64-linux-android)
+  endif()
+endif()
+
 if(CORE_SYSTEM_NAME MATCHES "android")
   if(CPU MATCHES arm64)
     set(OPENSSL_TARGET android-arm64)
