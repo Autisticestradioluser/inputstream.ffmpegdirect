@@ -88,8 +88,11 @@ list(APPEND configure_command --with-zlib-lib=${OUTPUT_DIR}/lib)
 if(CORE_SYSTEM_NAME MATCHES "android")
   list(APPEND configure_command -U__ANDROID_API__)
   list(APPEND configure_command -D__ANDROID_API__=21)
-  list(APPEND configure_command -isystem ${NDKROOT}/sysroot/usr/include)
-  list(APPEND configure_command -isystem ${NDKROOT}/sysroot/usr/include/${HOST})
+  # NDK r23+ removed $NDK/sysroot; the unified sysroot lives under the
+  # llvm prebuilt dir, with per-arch include dirs below usr/include.
+  # TOOLCHAIN is defaulted above from the compiler location.
+  list(APPEND configure_command -isystem ${TOOLCHAIN}/sysroot/usr/include)
+  list(APPEND configure_command -isystem ${TOOLCHAIN}/sysroot/usr/include/${HOST})
 endif()
 
 list(APPEND build_command ${CMAKE_COMMAND} -E env)
