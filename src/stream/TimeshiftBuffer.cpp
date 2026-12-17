@@ -141,19 +141,28 @@ void TimeshiftBuffer::AddPacket(DEMUX_PACKET* packet)
       m_readingInitialPackets = false;
   }
 
+  const bool havePts = packet->pts != STREAM_NOPTS_VALUE && packet->pts > 0;
   int secondsSinceStart = 0;
-  if (packet->pts != STREAM_NOPTS_VALUE && packet->pts > 0)
+  if (havePts)
     secondsSinceStart = packet->pts / STREAM_TIME_BASE;
 
   // A splice that rebases PTS shows up as a jump between consecutive
   // packets far above the largest healthy gap. Log it once at the boundary so
   // kodi.log can be correlated with VideoPlayer's catch-up seek storm that
   // follows; nothing is rebased here yet.
-  const int ptsDelta = secondsSinceStart - m_lastPacketSecondsSinceStart;
-  if (m_lastPacketSecondsSinceStart > 0 &&
-      (ptsDelta > PTS_SPLICE_LOG_THRESHOLD_SECS || ptsDelta < -PTS_SPLICE_LOG_THRESHOLD_SECS))
-    Log(LOGLEVEL_WARNING, "%s - PTS discontinuity: last packet %ds, this packet %ds (delta %ds)",
-        __FUNCTION__, m_lastPacketSecondsSinceStart, secondsSinceStart, ptsDelta);
+  //
+  // Only packets with a valid PTS take part: zero-size EAGAIN/timeout and
+  // STREAMCHANGE packets carry STREAM_NOPTS_VALUE and must neither trigger the
+  // check nor reset the baseline — Finish() writes this baseline + 1 as the
+  // end time of the final .idx line, so a NOPTS reset would corrupt it.
+  if (havePts)
+  {
+    const int ptsDelta = secondsSinceStart - m_lastPacketSecondsSinceStart;
+    if (m_lastPacketSecondsSinceStart > 0 &&
+        (ptsDelta > PTS_SPLICE_LOG_THRESHOLD_SECS || ptsDelta < -PTS_SPLICE_LOG_THRESHOLD_SECS))
+      Log(LOGLEVEL_WARNING, "%s - PTS discontinuity: last packet %ds, this packet %ds (delta %ds)",
+          __FUNCTION__, m_lastPacketSecondsSinceStart, secondsSinceStart, ptsDelta);
+  }
 
   if (secondsSinceStart - m_lastSegmentSecondsSinceStart >= TIMESHIFT_SEGMENT_LENGTH_SECS)
   {
@@ -187,7 +196,10 @@ void TimeshiftBuffer::AddPacket(DEMUX_PACKET* packet)
       m_lastSegmentSecondsSinceStart = secondsSinceStart;
     }
   }
-  m_lastPacketSecondsSinceStart = secondsSinceStart;
+  // Same valid-PTS guard as the discontinuity check: the baseline tracks the
+  // last real media packet, so NOPTS packets cannot zero it (Finish() reads it).
+  if (havePts)
+    m_lastPacketSecondsSinceStart = secondsSinceStart;
 
   m_writeSegment->AddPacket(packet);
 }
