@@ -94,6 +94,15 @@ protected:
 private:
   static const int TIMESHIFT_SEGMENT_LENGTH_SECS = 12;
   static const int SEGMENT_INDEX_FILE_LINE_LENGTH = 30;
+  // SearchOnDiskIndex() computes .idx byte offsets as searchValue * LINE_LENGTH,
+  // which is only valid while every line is exactly 30 bytes: the writer's
+  // StringUtils::Format("%9d,%9d,%9d\n", ...) = 9+1+9+1+9+1. A different width
+  // silently corrupts every disk seek.
+  static_assert(SEGMENT_INDEX_FILE_LINE_LENGTH == 30, ".idx byte offsets assume 30-byte lines (%9d,%9d,%9d\\n)");
+  // A splice can rebase PTS between consecutive packets. Healthy gaps
+  // measured on this provider top out at 17.9s, so anything past 60s is a
+  // discontinuity worth logging (see TimeshiftBuffer::AddPacket).
+  static const int PTS_SPLICE_LOG_THRESHOLD_SECS = 60;
   static const int TIMESHIFT_SEGMENT_IN_MEMORY_INDEXED_LENGTH_SECS = 60 * 12; // 12 minutes
   static const int MAX_IN_MEMORY_SEGMENT_INDEXES = TIMESHIFT_SEGMENT_IN_MEMORY_INDEXED_LENGTH_SECS / TIMESHIFT_SEGMENT_LENGTH_SECS + 1;
   static constexpr float DEFAULT_TIMESHIFT_SEGMENT_ON_DISK_LENGTH_HOURS = 1.0f;

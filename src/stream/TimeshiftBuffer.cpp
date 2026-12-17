@@ -145,6 +145,16 @@ void TimeshiftBuffer::AddPacket(DEMUX_PACKET* packet)
   if (packet->pts != STREAM_NOPTS_VALUE && packet->pts > 0)
     secondsSinceStart = packet->pts / STREAM_TIME_BASE;
 
+  // A splice that rebases PTS shows up as a jump between consecutive
+  // packets far above the largest healthy gap. Log it once at the boundary so
+  // kodi.log can be correlated with VideoPlayer's catch-up seek storm that
+  // follows; nothing is rebased here yet.
+  const int ptsDelta = secondsSinceStart - m_lastPacketSecondsSinceStart;
+  if (m_lastPacketSecondsSinceStart > 0 &&
+      (ptsDelta > PTS_SPLICE_LOG_THRESHOLD_SECS || ptsDelta < -PTS_SPLICE_LOG_THRESHOLD_SECS))
+    Log(LOGLEVEL_WARNING, "%s - PTS discontinuity: last packet %ds, this packet %ds (delta %ds)",
+        __FUNCTION__, m_lastPacketSecondsSinceStart, secondsSinceStart, ptsDelta);
+
   if (secondsSinceStart - m_lastSegmentSecondsSinceStart >= TIMESHIFT_SEGMENT_LENGTH_SECS)
   {
     m_readingInitialPackets = false;
@@ -369,18 +379,22 @@ bool TimeshiftBuffer::Seek(double timeMs)
   int seekSeconds = timeMs / 1000;
   std::lock_guard<std::mutex> lock(m_mutex);
 
+  Log(LOGLEVEL_DEBUG, "%s - Seek to %.0f ms -> %ds (on-disk from %ds, in-memory from %ds)",
+      __FUNCTION__, timeMs, seekSeconds, m_minOnDiskSeekTimeIndex, m_minInMemorySeekTimeIndex);
+
   if (seekSeconds < 0)
       seekSeconds = m_minOnDiskSeekTimeIndex;
 
-  // Guard against seeking into already-evicted on-disk segments. If the target
-  // time is before the earliest on-disk segment, the .seg file was deleted and
-  // the .idx entry is stale. Return false rather than searching the index and
-  // failing silently (the user gets no feedback and core treats it as a jolt).
+  // The target time is before the earliest on-disk segment: the .seg file was
+  // deleted and the .idx entry is stale. Clamping to the earliest time still on
+  // disk keeps the seek usable. Returning false here made core re-seek/loop and
+  // could strand playback on an earlier region. The clamp still
+  // refuses stale .idx lookups, it just never strands the player.
   if (seekSeconds < m_minOnDiskSeekTimeIndex)
   {
-    Log(LOGLEVEL_WARNING, "%s - Seek target %d is before earliest on-disk segment %d, cannot seek",
+    Log(LOGLEVEL_WARNING, "%s - Seek target %ds is before earliest on-disk segment %ds, clamping to it",
         __FUNCTION__, seekSeconds, m_minOnDiskSeekTimeIndex);
-    return false;
+    seekSeconds = m_minOnDiskSeekTimeIndex;
   }
 
   if (seekSeconds >= m_minInMemorySeekTimeIndex)
