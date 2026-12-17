@@ -1,3 +1,8 @@
+v22.2.12
+- Fixed finite sources never ending in timeshift stream mode, enabled per stream with the new terminal_eof property
+- Fixed is_realtime_stream being ignored in timeshift stream mode
+- Fixed seeking to the start of a timeshift segment skipping the first packets
+
 v22.2.12.20261002
 - Timeshift: declare end of stream when the source stops delivering, instead of looping on it.
   When a live source dies, DemuxRead() returns nullptr immediately and for as long as the stream

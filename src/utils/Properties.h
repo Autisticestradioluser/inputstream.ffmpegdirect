@@ -7,6 +7,7 @@
 
 #pragma once
 
+#include <optional>
 #include <string>
 
 namespace ffmpegdirect
@@ -29,11 +30,14 @@ namespace ffmpegdirect
 
   struct Properties
   {
+    bool IsRealTimeStream() const
+    {
+      return m_isRealTimeStream.value_or(m_streamMode == StreamMode::TIMESHIFT);
+    }
+
     std::string m_programProperty;
-    // Must be initialised: this is only assigned when the is_realtime_stream property is
-    // present, and an indeterminate value silently disables the stream analysis that fills
-    // in codec parameters for clients that do not send the property.
-    bool m_isRealTimeStream = false;
+    std::optional<bool> m_isRealTimeStream;
+    bool m_terminalEof = false;
     StreamMode m_streamMode = StreamMode::NONE;
     OpenMode m_openMode = OpenMode::DEFAULT;
     std::string m_manifestType;

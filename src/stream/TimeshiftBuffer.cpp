@@ -124,6 +124,13 @@ void TimeshiftBuffer::AddPacket(DEMUX_PACKET* packet)
     return;
   }
 
+  if (packet->pts != STREAM_NOPTS_VALUE)
+  {
+    const int64_t packetMilliseconds = static_cast<int64_t>(packet->pts / STREAM_TIME_BASE * 1000);
+    if (packetMilliseconds > m_lastPacketMilliseconds)
+      m_lastPacketMilliseconds = packetMilliseconds;
+  }
+
   // Useful for debugging the initial set of packets in a stream
   if (m_readingInitialPackets)
   {
@@ -274,12 +281,12 @@ DEMUX_PACKET* TimeshiftBuffer::ReadPacket()
       std::shared_ptr<TimeshiftSegment> m_previousReadSegment = m_readSegment;
 
       m_readSegment = m_readSegment->GetNextSegment();
-      // Fabricating a successor is only correct while the writer is still producing: that is how
-      // a segment on disk from an earlier part of the session gets reloaded. After the source is
-      // finished there is provably no successor (AddPacket() refuses further packets), and
-      // making one here is not harmless: the TimeshiftSegment constructor creates the .seg file
-      // and ForceLoadSegment/LoadSegment marks it m_completed unconditionally, so every
-      // subsequent call would repeat it - one file per call, forever.
+      // The write segment is incomplete on disk, so it can only be read from memory
+      if (!m_readSegment && m_previousReadSegment->GetSegmentId() + 1 == m_writeSegment->GetSegmentId())
+        m_readSegment = m_writeSegment;
+      // Fabricating a successor on disk is only correct while the writer is still producing:
+      // after the source is finished there is provably no successor, and making one here
+      // creates one file per call forever.
       if (!m_readSegment && !m_finished && !m_recovering)
       {
         m_readSegment = std::make_shared<TimeshiftSegment>(m_demuxPacketManager, m_streamId, m_previousReadSegment->GetSegmentId() + 1, m_timeshiftBufferPath);

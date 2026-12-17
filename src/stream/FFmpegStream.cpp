@@ -689,7 +689,12 @@ bool FFmpegStream::Open(bool fileinfo)
 {
   const AVInputFormat* iformat = nullptr;
   std::string strFile;
-  m_streaminfo = !m_isRealTimeStream && !m_reopen;;
+  // Run stream analysis on the FIRST open unconditionally. Gating it on !m_isRealTimeStream
+  // (as upstream does) would skip avformat_find_stream_info for clients that do not send
+  // the is_realtime_stream property in timeshift mode — where the resolved realtime value
+  // defaults to true — leaving profile, resolution and channel count unknown and re-arming
+  // Kodi's per-frame profile-change detection (the phantom stream changes bug).
+  m_streaminfo = !m_reopen;
   m_currentPts = STREAM_NOPTS_VALUE;
   m_speed = STREAM_PLAYSPEED_NORMAL;
   m_program = UINT_MAX;
