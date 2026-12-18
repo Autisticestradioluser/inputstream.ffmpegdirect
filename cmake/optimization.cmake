@@ -5,8 +5,16 @@
 #
 # The NDK toolchain sets CMAKE_C_FLAGS/CMAKE_CXX_FLAGS to include -g (debug
 # info) and CMAKE_C_FLAGS_RELEASE/CMAKE_CXX_FLAGS_RELEASE are empty by default.
-# This override forces -O2 -flto=thin -DNDEBUG and adds --gc-sections to the linker flags.
-# Both addons build at -O2 with NEONv2/cortex-a53 tuning for armv8a32.
+# This override forces the selected optimization level with -flto=thin -DNDEBUG
+# and adds --gc-sections to the linker flags. The level comes from the OPT_LEVEL
+# environment variable (set and validated by build-android-zips.sh against
+# -Ofast/-O2/-O3/-Os); -O2 is the committed default when unset. Both addons use
+# NEONv2/cortex-a53 tuning for armv8a32.
+if(DEFINED ENV{OPT_LEVEL})
+  set(OPT_LEVEL "$ENV{OPT_LEVEL}")
+else()
+  set(OPT_LEVEL "-O2")
+endif()
 #
 # NOTE: This file is processed during project()/enable_language(), which runs
 # BEFORE CMAKE_BUILD_TYPE is guaranteed to be set in all generator paths.
@@ -17,10 +25,10 @@
 # corrupts those.
 string(REGEX REPLACE "(^| )-g( |$)" " " CMAKE_C_FLAGS "${CMAKE_C_FLAGS}")
 string(REGEX REPLACE "(^| )-g( |$)" " " CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS}")
-set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -O2 -flto=thin -DNDEBUG -mfpu=neon-fp-armv8 -mfloat-abi=softfp -mtune=cortex-a53 -ffunction-sections -fdata-sections")
-set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -O2 -flto=thin -DNDEBUG -mfpu=neon-fp-armv8 -mfloat-abi=softfp -mtune=cortex-a53 -ffunction-sections -fdata-sections")
-set(CMAKE_C_FLAGS_RELEASE "-O2 -flto=thin -DNDEBUG -mfpu=neon-fp-armv8 -mfloat-abi=softfp -mtune=cortex-a53 -ffunction-sections -fdata-sections")
-set(CMAKE_CXX_FLAGS_RELEASE "-O2 -flto=thin -DNDEBUG -mfpu=neon-fp-armv8 -mfloat-abi=softfp -mtune=cortex-a53 -ffunction-sections -fdata-sections")
+set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} ${OPT_LEVEL} -flto=thin -DNDEBUG -mfpu=neon-fp-armv8 -mfloat-abi=softfp -mtune=cortex-a53 -ffunction-sections -fdata-sections")
+set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} ${OPT_LEVEL} -flto=thin -DNDEBUG -mfpu=neon-fp-armv8 -mfloat-abi=softfp -mtune=cortex-a53 -ffunction-sections -fdata-sections")
+set(CMAKE_C_FLAGS_RELEASE "${OPT_LEVEL} -flto=thin -DNDEBUG -mfpu=neon-fp-armv8 -mfloat-abi=softfp -mtune=cortex-a53 -ffunction-sections -fdata-sections")
+set(CMAKE_CXX_FLAGS_RELEASE "${OPT_LEVEL} -flto=thin -DNDEBUG -mfpu=neon-fp-armv8 -mfloat-abi=softfp -mtune=cortex-a53 -ffunction-sections -fdata-sections")
 
 # Linker flags: add --gc-sections to drop unused code and --icf=all for
 # identical code folding (merges duplicate functions/data across translation units)
